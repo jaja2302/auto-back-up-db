@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Daily Database Backup — Auto detect MySQL + PostgreSQL
-Backup separate per DB → upload ke Google Drive
+Backup separate per DB → upload ke Google Drive → auto cleanup GDrive
 Install deps: pip install python-dotenv --break-system-packages
 """
 
@@ -33,11 +33,12 @@ PG_PASSWORD = os.getenv("PG_PASSWORD", "")
 # ─────────────────────────────────────────────
 # BACKUP SETTINGS
 # ─────────────────────────────────────────────
-BACKUP_DIR     = os.getenv("BACKUP_DIR", "/root/backups")
-RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "7"))
-GDRIVE_REMOTE  = os.getenv("GDRIVE_REMOTE", "gdrive")
-GDRIVE_FOLDER  = os.getenv("GDRIVE_FOLDER", "db-backups")
-LOG_FILE       = os.getenv("LOG_FILE", "/root/backups/backup.log")
+BACKUP_DIR          = os.getenv("BACKUP_DIR", "/root/backups")
+RETENTION_DAYS      = int(os.getenv("RETENTION_DAYS", "7"))
+GDRIVE_REMOTE       = os.getenv("GDRIVE_REMOTE", "gdrive")
+GDRIVE_FOLDER       = os.getenv("GDRIVE_FOLDER", "db-backups")
+GDRIVE_RETENTION    = int(os.getenv("GDRIVE_RETENTION_DAYS", "7"))  # retensi di GDrive
+LOG_FILE            = os.getenv("LOG_FILE", "/root/backups/backup.log")
 
 # System DB yang di-skip
 MYSQL_SKIP = {"information_schema", "performance_schema", "mysql", "sys"}
@@ -64,7 +65,8 @@ def compress_file(src: str) -> str:
     os.remove(src)
     return gz_path
 
-def cleanup_old_backups(db_dir: str):
+def cleanup_local_old_backups(db_dir: str):
+    """Hapus backup lokal lebih dari RETENTION_DAYS"""
     cutoff = datetime.now() - timedelta(days=RETENTION_DAYS)
     for fname in os.listdir(db_dir):
         fpath = os.path.join(db_dir, fname)
@@ -72,7 +74,50 @@ def cleanup_old_backups(db_dir: str):
             continue
         if datetime.fromtimestamp(os.path.getmtime(fpath)) < cutoff:
             os.remove(fpath)
-            log(f"  🗑  Deleted old: {fname}")
+            log(f"  🗑  [Local] Deleted old: {fname}")
+
+
+# ─────────────────────────────────────────────
+# GOOGLE DRIVE CLEANUP
+# ─────────────────────────────────────────────
+def cleanup_gdrive_old_backups(db_type: str, db_name: str):
+    """Hapus file di GDrive lebih dari GDRIVE_RETENTION hari"""
+    remote_path = f"{GDRIVE_REMOTE}:{GDRIVE_FOLDER}/{db_type}/{db_name}/"
+    cutoff_date = datetime.now() - timedelta(days=GDRIVE_RETENTION)
+
+    # List semua file di folder GDrive
+    cmd = ["rclone", "lsf", "--format", "tp", remote_path]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    if result.returncode != 0:
+        return  # folder belum ada atau error, skip
+
+    lines = result.stdout.decode().strip().split("\n")
+
+    deleted = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            # Format: "2026-03-12 00:00:00;filename.sql.gz"
+            parts = line.strip().split(";")
+            if len(parts) < 2:
+                continue
+            file_date_str = parts[0].strip()[:19]  # ambil "YYYY-MM-DD HH:MM:SS"
+            fname         = parts[1].strip()
+            file_date     = datetime.strptime(file_date_str, "%Y-%m-%d %H:%M:%S")
+
+            if file_date < cutoff_date:
+                delete_cmd = ["rclone", "deletefile", f"{remote_path}{fname}"]
+                del_result = subprocess.run(delete_cmd, stderr=subprocess.PIPE)
+                if del_result.returncode == 0:
+                    log(f"  🗑  [GDrive] Deleted old: {fname}")
+                    deleted += 1
+        except Exception:
+            continue
+
+    if deleted == 0:
+        pass  # tidak ada yang dihapus, normal
 
 
 # ─────────────────────────────────────────────
@@ -184,8 +229,8 @@ def dump_postgres(db_name: str, output_file: str) -> bool:
 # ─────────────────────────────────────────────
 # UPLOAD KE GOOGLE DRIVE
 # ─────────────────────────────────────────────
-def upload_to_gdrive(local_file: str, db_name: str) -> bool:
-    remote_path = f"{GDRIVE_REMOTE}:{GDRIVE_FOLDER}/{db_name}/"
+def upload_to_gdrive(local_file: str, db_type: str, db_name: str) -> bool:
+    remote_path = f"{GDRIVE_REMOTE}:{GDRIVE_FOLDER}/{db_type}/{db_name}/"
     result = subprocess.run(
         ["rclone", "copy", local_file, remote_path],
         stderr=subprocess.PIPE
@@ -193,7 +238,7 @@ def upload_to_gdrive(local_file: str, db_name: str) -> bool:
     if result.returncode != 0:
         log(f"  ❌ Upload failed: {result.stderr.decode().strip()}")
         return False
-    log(f"  ☁️  Uploaded → {GDRIVE_FOLDER}/{db_name}/{os.path.basename(local_file)}")
+    log(f"  ☁️  Uploaded → {GDRIVE_FOLDER}/{db_type}/{db_name}/{os.path.basename(local_file)}")
     return True
 
 
@@ -210,7 +255,7 @@ def backup_databases(db_list: list, db_type: str, timestamp: str) -> list:
 
         log(f"📦 [{db_type.upper()}] {db_name}")
 
-        # Dump
+        # 1. Dump
         if db_type == "mysql":
             success = dump_mysql(db_name, output_file)
         else:
@@ -220,16 +265,19 @@ def backup_databases(db_list: list, db_type: str, timestamp: str) -> list:
             results.append((db_name, db_type, "FAILED", "-"))
             continue
 
-        # Compress
+        # 2. Compress
         gz_file = compress_file(output_file)
         size_mb = os.path.getsize(gz_file) / (1024 * 1024)
         log(f"  ✅ {os.path.basename(gz_file)} ({size_mb:.2f} MB)")
 
-        # Upload
-        uploaded = upload_to_gdrive(gz_file, f"{db_type}/{db_name}")
+        # 3. Upload ke GDrive
+        uploaded = upload_to_gdrive(gz_file, db_type, db_name)
 
-        # Cleanup lama
-        cleanup_old_backups(db_dir)
+        # 4. Cleanup GDrive lama
+        cleanup_gdrive_old_backups(db_type, db_name)
+
+        # 5. Cleanup lokal lama
+        cleanup_local_old_backups(db_dir)
 
         status = "OK + Uploaded" if uploaded else "OK (upload failed)"
         results.append((db_name, db_type, status, f"{size_mb:.2f} MB"))
@@ -245,7 +293,8 @@ def run_backup():
     ensure_dir(BACKUP_DIR)
 
     log("=" * 55)
-    log("🚀 Starting daily backup — MySQL + PostgreSQL")
+    log("🚀 Starting backup — MySQL + PostgreSQL")
+    log(f"📅 Retention: Local={RETENTION_DAYS}d | GDrive={GDRIVE_RETENTION}d")
     log("=" * 55)
 
     all_results = []
